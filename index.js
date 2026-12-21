@@ -963,6 +963,13 @@ const HTML_PAGE = `
             </div>
         </div>
         
+        <!-- 访问密钥：服务开启认证后需要填写，只保存在当前浏览器 -->
+        <div class="form-group access-key">
+            <label class="form-label" for="accessKeyInput">访问密钥</label>
+            <input type="password" class="form-input" id="accessKeyInput" autocomplete="off"
+                   placeholder="服务开启认证后需要填写，只保存在这个浏览器里">
+        </div>
+
         <!-- 主功能切换器 -->
         <div class="mode-switcher">
             <button type="button" class="mode-btn active" id="ttsMode">
@@ -1179,7 +1186,7 @@ const HTML_PAGE = `
                             <div class="token-option">
                                 <label class="token-label">
                                     <input type="radio" name="tokenOption" value="default" checked>
-                                    <span>使用默认Token</span>
+                                    <span>使用服务端配置的Token</span>
                                 </label>
                             </div>
                             <div class="token-option">
@@ -1525,6 +1532,21 @@ const HTML_PAGE = `
         }
 
         // 初始化页面
+        const ACCESS_KEY_STORAGE = 'voicecraft.accessKey';
+        function authHeaders(extra) {
+            let key = '';
+            try { key = (localStorage.getItem(ACCESS_KEY_STORAGE) || '').trim(); } catch (e) {}
+            const headers = Object.assign({}, extra || {});
+            if (key) { headers['Authorization'] = 'Bearer ' + key; }
+            return headers;
+        }
+        document.addEventListener('DOMContentLoaded', function() {
+            const accessKeyInput = document.getElementById('accessKeyInput');
+            try { accessKeyInput.value = localStorage.getItem(ACCESS_KEY_STORAGE) || ''; } catch (e) {}
+            accessKeyInput.addEventListener('input', function() {
+                try { localStorage.setItem(ACCESS_KEY_STORAGE, accessKeyInput.value.trim()); } catch (e) {}
+            });
+        });
         document.addEventListener('DOMContentLoaded', function() {
             // 初始化国际化
             initializeI18n();
@@ -1706,9 +1728,9 @@ const HTML_PAGE = `
                     
                     response = await fetch('/v1/audio/speech', {
                         method: 'POST',
-                        headers: {
+                        headers: authHeaders({
                             'Content-Type': 'application/json',
-                        },
+                        }),
                         body: JSON.stringify({
                             input: text,
                             voice: voice,
@@ -1731,6 +1753,7 @@ const HTML_PAGE = `
                     
                     response = await fetch('/v1/audio/speech', {
                         method: 'POST',
+                        headers: authHeaders(),
                         body: formData
                     });
                 }
@@ -1975,6 +1998,7 @@ const HTML_PAGE = `
                 
                 const response = await fetch('/v1/audio/transcriptions', {
                     method: 'POST',
+                    headers: authHeaders(),
                     body: formData
                 });
                 
@@ -2103,11 +2127,56 @@ const HTML_PAGE = `
 
 export default {
     async fetch(request, env, ctx) {
-        return handleRequest(request);
+        return handleRequest(request, env || {});
     }
 };
 
-async function handleRequest(request) {
+// Access control: when the API_KEY secret is set, the speech and transcription APIs require
+// "Authorization: Bearer <API_KEY>" (or an "x-api-key" header). Without API_KEY the service stays open.
+async function sha256Bytes(text) {
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+}
+
+async function isAuthorized(request, env) {
+    const expected = env.API_KEY;
+    if (!expected) {
+        return true;
+    }
+    const header = request.headers.get("Authorization") || "";
+    const match = header.match(/^Bearer\s+(.+)$/i);
+    const provided = match ? match[1].trim() : (request.headers.get("x-api-key") || "").trim();
+    if (!provided) {
+        return false;
+    }
+    // Compare fixed-length digests in constant time so timing does not reveal the key.
+    const a = await sha256Bytes(provided);
+    const b = await sha256Bytes(expected);
+    let diff = 0;
+    for (let i = 0; i < a.length; i++) {
+        diff |= a[i] ^ b[i];
+    }
+    return diff === 0;
+}
+
+function unauthorizedResponse() {
+    return new Response(JSON.stringify({
+        error: {
+            message: "需要有效的访问密钥（Authorization: Bearer <API_KEY>）",
+            type: "invalid_request_error",
+            param: null,
+            code: "unauthorized"
+        }
+    }), {
+        status: 401,
+        headers: {
+            "Content-Type": "application/json",
+            "WWW-Authenticate": "Bearer",
+            ...makeCORSHeaders()
+        }
+    });
+}
+
+async function handleRequest(request, env) {
     if (request.method === "OPTIONS") {
         return handleOptions(request);
     }
@@ -2128,9 +2197,13 @@ async function handleRequest(request) {
         });
     }
 
+    if ((path === "/v1/audio/transcriptions" || path === "/v1/audio/speech") && !(await isAuthorized(request, env))) {
+        return unauthorizedResponse();
+    }
+
     if (path === "/v1/audio/transcriptions") {
         try {
-            return await handleAudioTranscription(request);
+            return await handleAudioTranscription(request, env);
         } catch (error) {
             console.error("Audio transcription error:", error);
             return new Response(JSON.stringify({
@@ -2547,7 +2620,7 @@ function makeCORSHeaders() {
     return {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET,HEAD,POST,OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, x-api-key",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key",
         "Access-Control-Max-Age": "86400"
     };
 }
@@ -2738,7 +2811,7 @@ async function handleFileUpload(request) {
 }
 
 // 处理语音转录的函数
-async function handleAudioTranscription(request) {
+async function handleAudioTranscription(request, env) {
     try {
         // 验证请求方法
         if (request.method !== 'POST') {
@@ -2848,7 +2921,24 @@ async function handleAudioTranscription(request) {
         }
 
         // 使用默认token或用户提供的token
-        const token = customToken || 'sk-wtldsvuprmwltxpbspbmawtolbacghzawnjhtlzlnujjkfhh';
+        // Caller's token, or the service's own SILICONFLOW_TOKEN secret. No embedded fallback key.
+        const token = customToken || env.SILICONFLOW_TOKEN;
+        if (!token) {
+            return new Response(JSON.stringify({
+                error: {
+                    message: "服务端没有配置硅基流动 Token，请选择“使用硅基流动自定义Token”并填写",
+                    type: "invalid_request_error",
+                    param: "token",
+                    code: "token_required"
+                }
+            }), {
+                status: 400,
+                headers: {
+                    "Content-Type": "application/json",
+                    ...makeCORSHeaders()
+                }
+            });
+        }
 
         // 构建发送到硅基流动API的FormData
         const apiFormData = new FormData();
